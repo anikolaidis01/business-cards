@@ -5,7 +5,7 @@ import qrcode from '../vendor/qrcode.js';
 qrcode.stringToBytes = s => Array.from(new TextEncoder().encode(s));
 
 export const TEXT_FIELDS = ['name', 'title', 'business', 'phone', 'whatsapp', 'email', 'website',
-  'address', 'instagram', 'linkedin', 'facebook', 'tiktok', 'note'];
+  'address', 'instagram', 'linkedin', 'facebook', 'tiktok', 'note', 'phone2'];
 const STYLE_FIELDS = ['theme', 'custom', 'layout', 'font'];
 
 export const THEMES = {
@@ -82,6 +82,7 @@ export function contactLinks(c) {
   const wa = digits(c.whatsapp);
   return [
     c.phone && ['Call', c.phone, 'tel:' + c.phone.replace(/[^\d+*#]/g, '')],
+    c.phone2 && ['Call', c.phone2, 'tel:' + c.phone2.replace(/[^\d+*#]/g, '')],
     wa && ['WhatsApp', c.whatsapp, 'https://wa.me/' + wa],
     c.email && ['Email', c.email, 'mailto:' + encodeURIComponent(c.email.trim()).replace('%40', '@')],
     webUrl(c.website) && ['Website', shortUrl(c.website), webUrl(c.website)],
@@ -113,7 +114,8 @@ export function vcard(c, eol = '\r\n') {
     c.business && `ORG:${esc(c.business)}`,
     c.title && `TITLE:${esc(c.title)}`,
     c.phone && `TEL;TYPE=CELL:${esc(c.phone)}`,
-    wa && wa !== digits(c.phone) && `TEL;TYPE=CELL:+${wa}`,
+    c.phone2 && `TEL;TYPE=WORK:${esc(c.phone2)}`,
+    wa && wa !== digits(c.phone) && wa !== digits(c.phone2) && `TEL;TYPE=CELL:+${wa}`,
     c.email && `EMAIL:${esc(c.email)}`,
     webUrl(c.website) && `URL:${webUrl(c.website)}`,
     ...socialLinks(c).map(l => `URL:${l[2]}`),
@@ -127,7 +129,8 @@ export function vcardFile(c) {
 
 /* ---------- Share link: the whole card lives after the #, which browsers never send to a server ---------- */
 
-const LINK_FIELDS = [...TEXT_FIELDS, ...STYLE_FIELDS];
+// Links people have already shared depend on this order: only ever add to the end.
+const LINK_FIELDS = [...TEXT_FIELDS.filter(f => f !== 'phone2'), ...STYLE_FIELDS, 'phone2'];
 
 export function encodeCard(c) {
   const values = LINK_FIELDS.map(f => (f === 'custom' && c.theme !== 'custom') ? '' : c[f] || '');

@@ -1,7 +1,7 @@
 import * as db from './db.js';
 import { THEMES, LAYOUTS, FONTS, TEXT_FIELDS, blankCard, cardPictures, cleanCard, displayName, drawCard, drawQr, isOwn, qrText,
   shareLink, vcardFile, walletImage } from './card.js';
-import { cropper, edgeColor, hasQr, openCardFile, rotate } from './import.js';
+import { cardShaped, cropper, cutOut, edgeColor, findCard, openCardFile, rotate, wholePicture } from './import.js';
 import { readKeyFile, saveUrl } from './google-wallet.js';
 
 const view = document.getElementById('view');
@@ -180,20 +180,21 @@ async function openPresent(box) {
 
 /* ---------- Wallet ---------- */
 
-async function walletSheet(card) {
+async function walletSheet(card, sendNow) {
   const platform = isIOS ? 'apple' : 'google';
   const [file, cfg] = await Promise.all([walletImage(card), db.getSetting('google')]);
   const preview = h('img', { src: URL.createObjectURL(file), alt: 'Your card with its QR code', className: 'wallet-img' });
   const body = h('div');
+  const canSend = !!navigator.canShare?.({ files: [file] }), send = () => navigator.share({ files: [file] });
   const noQr = card.qr === 'none' && h('p', { className: 'hint' }, 'This card has no added QR code. If there isn’t one printed on it either, your wallet may not accept the picture.');
   const steps = (...s) => h('ol', { className: 'steps' }, s.map(t => h('li', {}, t)));
   const show = p => {
     for (const r of tabs.querySelectorAll('input')) r.checked = r.value === p;
     body.replaceChildren(...(p === 'apple' ? [
-      steps(isIOS ? 'Tap Save image, then choose Save Image.' : 'Send the image to your iPhone and save it to Photos.',
+      steps(isIOS ? 'Tap Save picture, then choose Save Image.' : 'Send the image to your iPhone and save it to Photos.',
         'In Photos, open the image and tap Info, or swipe up.', 'Tap Add Pass to Wallet, check the details and add it.'),
       h('p', { className: 'hint' }, 'Apple Wallet makes its own pass from the picture. To show your card exactly as it is, open it here.'),
-      btn(isIOS ? 'Save image' : 'Send image', () => shareFile(file, 'Image saved to your downloads.'), 'primary wide'),
+      btn(isIOS ? 'Save picture' : 'Send picture', () => shareFile(file, 'Image saved to your downloads.'), 'primary wide'),
       h('details', {}, h('summary', {}, 'I don’t see Add Pass to Wallet'),
         h('p', {}, 'That button needs iOS 27 and an iPhone 15 Pro or newer. On other iPhones with iOS 27, add it by hand:'),
         steps('Show this card’s QR code on another screen. Send link or the saved image will do.',
@@ -202,10 +203,12 @@ async function walletSheet(card) {
         h('p', {}, 'On older iOS, keep this app on your Home Screen and show the code from here.')),
     ] : [
       cfg && btn('Add to Google Wallet', async () => { location.href = await saveUrl(card, cfg); }, 'primary wide'),
-      cfg && h('p', { className: 'hint' }, 'Or add it from an image:'),
-      steps('Save the image to your phone.', 'In Google Wallet, tap Add to Wallet, then Everything else.', 'Choose the image, check the details and tap Add.'),
+      cfg && h('p', { className: 'hint' }, 'Or add it from the picture:'),
+      canSend && btn('Send to Google Wallet', send, (cfg ? '' : 'primary ') + 'wide'),
+      canSend && h('p', { className: 'hint' }, 'Choose Google Wallet in the list, check the details and tap Add. It isn’t in the list on every phone yet. If you don’t see it:'),
+      steps('Save the picture to your phone.', 'In Google Wallet, tap Add to Wallet, then Everything else.', 'Choose the picture, check the details and tap Add.'),
+      btn('Save picture', () => { download(file); toast('Picture saved. Now open Google Wallet.'); }, (cfg || canSend ? '' : 'primary ') + 'wide'),
       h('p', { className: 'hint' }, 'Google Wallet makes its own pass from the picture and keeps the picture with it. To show your card exactly as it is, open it here.'),
-      btn('Save image', () => { download(file); toast('Image saved. Now open Google Wallet.'); }, (cfg ? '' : 'primary ') + 'wide'),
       h('details', {}, h('summary', {}, 'I don’t see Everything else'),
         h('p', {}, 'Update Google Wallet first. Google doesn’t offer this in every country; India, Australia and Japan have been left out.'),
         h('p', {}, 'You can still show the code from this app, or ', h('a', { href: '#/settings', onclick: () => sheet.close() }, 'connect your own Google Wallet account'), ' in Settings.')),
@@ -215,6 +218,8 @@ async function walletSheet(card) {
   const tabs = h('fieldset', { className: 'segs' }, h('legend', { className: 'sr' }, 'Wallet'), tab('apple', 'Apple Wallet'), tab('google', 'Google Wallet'));
   show(platform);
   openSheet(h('h2', {}, 'Add to wallet'), tabs, preview, noQr, body);
+  // Straight from the review: open the phone's share list at once. The steps stay on screen behind it.
+  if (sendNow && canSend) await send().catch(e => { if (!['AbortError', 'NotAllowedError'].includes(e.name)) throw e; });
 }
 
 /* ---------- Edit ---------- */
@@ -224,6 +229,7 @@ const FIELD_INFO = {
   title: ['Title', { autocomplete: 'organization-title' }],
   business: ['Business name', { autocomplete: 'organization', autocapitalize: 'words' }],
   phone: ['Phone', { type: 'tel', autocomplete: 'tel' }],
+  phone2: ['Second phone', { type: 'tel' }],
   whatsapp: ['WhatsApp', { type: 'tel' }, 'Include the country code, like +44.'],
   email: ['Email', { type: 'email', autocomplete: 'email' }],
   website: ['Website', { inputMode: 'url', autocapitalize: 'none', autocomplete: 'url' }],
@@ -245,13 +251,12 @@ function field(target, key, onchange, label, attrs, hint) {
 const hasContent = c => [...TEXT_FIELDS, 'niche', 'logo', 'front'].some(f => c[f]);
 
 let flushSave = async () => {};
-async function editView(id, importing) {
+async function editView(id) {
   const existing = id && await db.getCard(id);
   if (id && !existing) return cardView(id);
   const defaults = await db.getSetting('details') || {};
   const card = existing || blankCard(defaults);
   if (!existing) card.theme = Object.keys(THEMES)[(await db.allCards()).length % Object.keys(THEMES).length];
-  if (importing) card.own = true;
   const face = h('canvas', { className: 'face' });
   let timer, dirty = false, frame;
   const save = async () => {
@@ -285,11 +290,8 @@ async function editView(id, importing) {
     const input = h('input', { type: 'file', accept: 'image/*,application/pdf,.pdf', id: 'own-' + side, className: 'sr', onchange: guard(async e => {
       const file = e.target.files[0]; if (!file) return;
       e.target.value = ''; toast('Opening your card…');
-      const pages = await openCardFile(file); toastBox.hidden = true;
-      cropSheet(pages[0], side === 'front' && pages[1] ? 'Front of your card' : label, async cut => {
-        await useSide(side, cut);
-        if (side === 'front' && pages[1]) cropSheet(pages[1], 'Back of your card', back => useSide('back', back));
-      });
+      const [{ picture }] = await openCardFile(file); toastBox.hidden = true;
+      cropSheet(picture, findCard(picture), label, cut => useSide(side, cut));
     }) });
     return [input, h('label', { htmlFor: 'own-' + side, className: 'btn' + (side === 'front' && !card.front ? ' primary' : '') },
       side === 'front' ? (card.front ? 'Replace front' : 'Choose photo, image or PDF') : (card.back ? 'Replace back' : 'Add back'))];
@@ -297,8 +299,6 @@ async function editView(id, importing) {
   const useSide = async (side, cut) => {
     card[side] = cut.toDataURL('image/jpeg', .93);
     if (side === 'front') card.faceColor = edgeColor(cut);
-    const found = await hasQr(cut);
-    if (found && card.qr !== 'none') { card.qr = 'none'; toast('Your card already has a QR code, so the app won’t add another.'); }
     showFace(); changed();
   };
   const showFace = () => {
@@ -306,13 +306,14 @@ async function editView(id, importing) {
     ownBox.hidden = !card.own;
     preview.hidden = card.own && !card.front;
     ownBox.replaceChildren(...[
-      !card.front && h('p', { className: 'hint' }, 'Use the file your card was printed from, or a clear photo of it. Next you can trim it to the edges.'),
       h('div', { className: 'row' }, sidePicker('front', 'Front of your card'), card.front && sidePicker('back', 'Back of your card'),
         card.back && btn('Remove back', () => { card.back = ''; showFace(); changed(); }, 'quiet')),
     ].filter(Boolean));
   };
   const faceChoice = (value, label) => h('label', { className: 'seg' },
-    h('input', { type: 'radio', name: 'own', value, checked: card.own === (value === 'own'), onchange: () => { card.own = value === 'own'; showFace(); changed(); } }), h('span', {}, label));
+    h('input', { type: 'radio', name: 'own', value, checked: card.own === (value === 'own'), onchange: () => {
+      if (!existing && value === 'own') return location.replace('#/new/import');
+      card.own = value === 'own'; showFace(); changed(); } }), h('span', {}, label));
   const preview = h('div', { className: 'preview' }, face);
   const f = k => field(card, k, changed);
   const done = btn('Done', async () => {
@@ -338,20 +339,127 @@ async function editView(id, importing) {
       h('h2', {}, 'Contact details'),
       h('p', { className: 'hint tight' }, 'People get these when they scan your QR code.'),
       f('name'), f('title'), f('business'), f('phone'), f('email'), f('website'),
-      h('details', { open: ['whatsapp', 'address', 'instagram', 'linkedin', 'facebook', 'tiktok', 'note'].some(k => card[k]) },
-        h('summary', {}, 'WhatsApp, address and social links'),
-        ['whatsapp', 'address', 'instagram', 'linkedin', 'facebook', 'tiktok', 'note'].map(f)),
+      h('details', { open: ['phone2', 'whatsapp', 'address', 'instagram', 'linkedin', 'facebook', 'tiktok', 'note'].some(k => card[k]) },
+        h('summary', {}, 'More details'),
+        ['phone2', 'whatsapp', 'address', 'instagram', 'linkedin', 'facebook', 'tiktok', 'note'].map(f)),
       look,
       h('button', { type: 'submit', className: 'sr', tabIndex: -1 }, 'Done')),
   ];
 }
-function cropSheet(source, title, use) {
-  let crop = cropper(source);
+function cropSheet(source, corners, title, use) {
+  let crop = cropper(source, corners);
   const holder = h('div', {}, crop.el);
   openSheet(h('h2', {}, title), h('p', { className: 'hint tight' }, 'Drag the corners to the edges of the card. If the picture is already just the card, leave them where they are.'),
     holder,
-    h('div', { className: 'row' }, btn('Turn', () => { source = rotate(source); crop = cropper(source); holder.replaceChildren(crop.el); }),
-      h('div', { className: 'grow' }, btn('Use this', async () => { const cut = crop.result(); sheet.close(); await use(cut); }, 'primary wide'))));
+    h('div', { className: 'row' }, btn('Turn', () => { source = rotate(source); crop = cropper(source, findCard(source)); holder.replaceChildren(crop.el); }),
+      h('div', { className: 'grow' }, btn('Use this', async () => { const p = crop.corners(), cut = cutOut(source, p); sheet.close(); await use(cut, source, p); }, 'primary wide'))));
+}
+
+/* ---------- Import: choose a file, review what was read, add to wallet ---------- */
+
+const REVIEW = ['name', 'title', 'business', 'phone', 'phone2', 'whatsapp', 'email', 'website', 'address', 'instagram', 'linkedin', 'facebook', 'tiktok', 'note'];
+let addNext = null; // the card to open the wallet sheet for, once its page is showing
+
+function importView() {
+  const reader = import('./read.js').then(m => { m.warmUp().catch(() => {}); return m; }).catch(() => null);
+  const card = { ...blankCard(), own: true }, sides = {}, touched = new Set();
+  const main = h('div', { className: 'pad group' }), title = bar('Import my card', '#/');
+  const fileButton = (side, label, cls) => {
+    const input = h('input', { type: 'file', accept: 'image/*,application/pdf,.pdf', id: 'own-' + side, className: 'sr', onchange: guard(async e => {
+      const file = e.target.files[0]; if (!file) return;
+      e.target.value = '';
+      busy('Opening your card');
+      try {
+        const pages = await openCardFile(file);
+        await place(side, pages[0]);
+        if (side === 'front' && pages[1]) await place('back', pages[1]);
+      } catch (err) { if (sides.front) review(); else start(); throw err; }
+      await readAll();
+    }) });
+    return [input, h('label', { htmlFor: 'own-' + side, className: 'btn ' + cls }, label)];
+  };
+  const start = () => main.replaceChildren(
+    h('p', {}, 'Choose the file your card was printed from, or take a clear photo of it. The app trims it, reads it and fills everything in. Then you check it.'),
+    ...fileButton('front', 'Choose photo or PDF', 'primary wide'),
+    h('p', { className: 'hint' }, 'Your card is read on this phone and never uploaded. The first time, the app downloads its reader (about 7 MB), so you need internet.'));
+  const busy = text => main.replaceChildren(...[card.front && faces(), h('p', { className: 'busy', role: 'status' }, text + '…')].filter(Boolean));
+  const faces = () => h('div', { className: 'faces' }, ['front', 'back'].filter(s => card[s]).map(s => {
+    const cv = h('canvas', { className: 'face' }); drawCard(cv, card, 1200, s); return cv;
+  }));
+
+  /** Trims one side. Asks for help only when the card's edges can't be found in a photo. */
+  async function place(side, { picture, lines }) {
+    const found = findCard(picture);
+    if (found || lines.length || cardShaped(picture)) return use(side, picture, found || wholePicture(picture), lines);
+    await new Promise((done, stop) => {
+      sheet.addEventListener('close', () => setTimeout(() => sides[side] ? done() : stop(Object.assign(new Error('Import cancelled.'), { name: 'AbortError' }))), { once: true });
+      cropSheet(picture, null, side === 'front' ? 'Front of your card' : 'Back of your card', (_, src, p) => use(side, src, p, lines));
+    });
+  }
+  function use(side, source, corners, lines = []) {
+    const cut = cutOut(source, corners);
+    sides[side] = { source, corners, cut, lines, read: null };
+    card[side] = cut.toDataURL('image/jpeg', .93);
+    if (side === 'front') card.faceColor = edgeColor(cut);
+  }
+  async function readAll() {
+    busy('Reading your card');
+    const m = await reader, codes = []; let all = [], problem = !m;
+    for (const side of m ? ['front', 'back'] : []) {
+      const s = sides[side]; if (!s) continue;
+      try {
+        if (!s.read) {
+          const { lines, turns, code } = await m.readSide(s.cut, rotate);
+          for (let i = 0; i < turns; i++) s.cut = rotate(s.cut);
+          if (turns) { card[side] = s.cut.toDataURL('image/jpeg', .93); s.lines = []; }
+          s.read = { lines: s.lines.length ? m.mergeLines(s.lines, lines) : lines, code };
+        }
+      } catch (e) { console.warn(e); problem = true; s.read = null; if (s.lines.length) all.push(...s.lines); continue; }
+      const base = all.length ? 1e5 : 0; // keep the back's lines after the front's
+      all.push(...s.read.lines.map(l => ({ ...l, y: l.y + base })));
+      if (s.read.code) codes.push(s.read.code);
+    }
+    const found = m ? m.sortOut(all, codes) : {};
+    for (const k of REVIEW) if (!touched.has(k)) card[k] = found[k] || '';
+    if (!touched.has('niche')) card.niche = card.title || card.business || '';
+    card.qr = codes.length ? 'none' : 'contact';
+    review(problem ? 'The card couldn’t be read' + (navigator.onLine ? '.' : ' because the reader needs internet the first time.') + ' Type the details below.'
+      : Object.keys(found).length ? '' : 'No text was found on the card. Try a sharper photo, or type the details below.', codes.length > 0);
+  }
+  function review(problem = '', hasCode = false) {
+    title.querySelector('h1').textContent = 'Check your card';
+    const input = k => field(card, k, () => touched.add(k));
+    const always = ['name', 'phone', 'email'], shown = REVIEW.filter(k => card[k] || always.includes(k)), others = REVIEW.filter(k => !shown.includes(k));
+    main.replaceChildren(...[
+      faces(),
+      h('div', { className: 'row even' },
+        btn('Adjust edges', () => adjust(['front', 'back'].filter(s => sides[s])), ''),
+        fileButton('front', 'Change card', ''), !card.back && fileButton('back', 'Add back', '')),
+      problem ? h('p', { className: 'warn', role: 'status' }, problem)
+        : h('p', {}, 'This is what your card says. Correct anything that’s wrong.'),
+      hasCode && h('p', { className: 'hint' }, 'Your card already has a QR code, so the app won’t add another.'),
+      ...shown.map(input),
+      others.length && h('details', {}, h('summary', {}, 'Add something else'), others.map(input)),
+      h('div', { className: 'dock' }, h('div', { className: 'one' }, btn('Looks right, add to wallet', confirm, 'primary'))),
+    ].filter(Boolean).flat());
+    scrollTo(0, 0);
+  }
+  function adjust([side, ...more]) {
+    const s = sides[side];
+    cropSheet(s.source, s.corners, side === 'front' ? 'Front of your card' : 'Back of your card', async (_, src, p) => {
+      use(side, src, p, s.lines);
+      if (more.length) adjust(more); else await readAll();
+    });
+  }
+  async function confirm() {
+    card.updatedAt = Date.now();
+    await db.putCard(cleanCard(card));
+    const cfg = await db.getSetting('google');
+    if (cfg) { history.replaceState(null, '', '#/card/' + card.id); location.href = await saveUrl(card, cfg); return; }
+    addNext = card.id; location.replace('#/card/' + card.id);
+  }
+  start();
+  return [title, main];
 }
 async function shrinkImage(file) {
   const url = URL.createObjectURL(file);
@@ -424,11 +532,12 @@ const render = guard(async () => {
   await flushSave(); flushSave = async () => {};
   if (sheet.open) sheet.close();
   const [, page, id] = location.hash.split('/');
-  const nodes = await (page === 'card' ? cardView(id) : page === 'edit' ? editView(id) : page === 'new' ? editView(null, id === 'import') : page === 'settings' ? settings() : home());
+  const nodes = await (page === 'card' ? cardView(id) : page === 'edit' ? editView(id) : page === 'new' ? (id === 'import' ? importView() : editView()) : page === 'settings' ? settings() : home());
   if (no !== renderNo) return;
   view.className = 'v-' + (page || 'home');
   view.replaceChildren(...nodes.flat().filter(Boolean));
   scrollTo(0, 0);
+  if (addNext && page === 'card' && addNext === id) { addNext = null; await walletSheet(await db.getCard(id), true); }
 });
 addEventListener('hashchange', render);
 addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
